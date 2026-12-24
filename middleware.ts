@@ -1,83 +1,72 @@
-import { clerkMiddleware } from '@clerk/nextjs/server';
-import { NextResponse, type NextRequest } from 'next/server';
-import { SESSION_COOKIE, type SessionRole, verifySessionToken } from '@/lib/ops-session';
+import { clerkMiddleware, createRouteMatcher } from "@clerk/nextjs/server"
+import { NextResponse } from "next/server"
+import { getPublishableKey } from "@/lib/clerk-keys"
 
-const PUBLIC_PATHS = new Set([
-  '/hr-operations',
-  '/design-studio',
-  '/client-onboard',
-  '/client-onboard/register',
-]);
+/**
+ * Routes that require an authenticated session. Fine-grained role checks live
+ * in the server components / actions themselves (via requireRole / authorize),
+ * but the middleware guarantees no unauthenticated request reaches them.
+ *
+ * Public pages (marketing site, sign-in, sign-up, health) are intentionally
+ * excluded so the existing public experience is preserved.
+ */
+const isProtectedRoute = createRouteMatcher([
+  // Note: /apply is intentionally NOT listed. It renders its own sign-in /
+  // create-account gate for signed-out visitors, then loads the application
+  // for authenticated applicants. Its server data calls remain protected.
+  "/dashboard(.*)",
+  "/recruiter(.*)",
+  "/hr(.*)",
+  "/design(.*)",
+  "/leads(.*)",
+  "/marketing(.*)",
+  "/admin(.*)",
+  "/training(.*)",
+  "/time-off(.*)",
+  "/portal(.*)",
+  "/redeem(.*)",
+  "/owner(.*)",
+  "/presentation(.*)",
+  // Note: /studio (Wrap Lab) and /billboards (Billboard Lab) are intentionally
+  // NOT listed. Anyone can design and preview a mockup; only sending it to the
+  // team (the submit server actions) requires an authenticated session.
+  "/review(.*)",
+  "/documents(.*)",
+  "/api/applications(.*)",
+  "/api/documents(.*)",
+  "/api/recruiter(.*)",
+  "/api/hr(.*)",
+  "/api/admin(.*)",
+])
 
-function getAllowedRoles(pathname: string): readonly SessionRole[] | null {
-  if (pathname.startsWith('/admin/settings')) {
-    return ['hr-manager'] as const;
-  }
-  if (pathname.startsWith('/admin/driver-codes')) {
-    return ['hr-manager', 'hr-recruiter'] as const;
-  }
-  if (pathname.startsWith('/hr-operations/payroll')) {
-    return ['hr-manager'] as const;
-  }
-  if (pathname.startsWith('/hr-operations')) {
-    return ['hr-manager', 'hr-recruiter'] as const;
-  }
-  if (pathname.startsWith('/design-studio')) {
-    return ['design-team'] as const;
-  }
-  if (pathname.startsWith('/client-onboard/projects')) {
-    return ['client'] as const;
-  }
-  return null;
-}
-
-async function opsMiddleware(request: NextRequest) {
-  const { pathname, search } = request.nextUrl;
-  const allowedRoles = getAllowedRoles(pathname);
-
-  // If no auth is required for this path, allow it through
-  if (!allowedRoles || PUBLIC_PATHS.has(pathname)) {
-    return NextResponse.next();
-  }
-
-  // Check if user has a valid session
-  const session = await verifySessionToken(request.cookies.get(SESSION_COOKIE)?.value);
-
-  if (!session) {
-    const redirectUrl = new URL('/client-onboard', request.url);
-    if (pathname.startsWith('/hr-operations') || pathname.startsWith('/admin/settings') || pathname.startsWith('/admin/driver-codes')) {
-      redirectUrl.pathname = '/hr-operations';
-    } else if (pathname.startsWith('/design-studio')) {
-      redirectUrl.pathname = '/design-studio';
+export default clerkMiddleware(
+  async (auth, req) => {
+    if (isProtectedRoute(req)) {
+      const { userId } = await auth()
+      if (!userId) {
+        // API routes get a 401; pages get redirected to sign-in.
+        if (req.nextUrl.pathname.startsWith("/api/")) {
+          return NextResponse.json({ error: "Unauthorized" }, { status: 401 })
+        }
+        const signInUrl = new URL("/sign-in", req.url)
+        signInUrl.searchParams.set("redirect_url", req.nextUrl.pathname)
+        return NextResponse.redirect(signInUrl)
+      }
     }
-    redirectUrl.searchParams.set('redirect', `${pathname}${search}`);
-    return NextResponse.redirect(redirectUrl);
-  }
-
-  // Verify user has required role
-  if (!allowedRoles.includes(session.role)) {
-    return NextResponse.redirect(new URL('/', request.url));
-  }
-
-  return NextResponse.next();
-}
-
-export default clerkMiddleware(async (_auth, request) => {
-  return opsMiddleware(request);
-});
+  },
+  {
+    // Guard against a malformed NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY env value.
+    // CLERK_SECRET_KEY is read from the environment automatically; passing it
+    // here would enable dynamic-keys mode and require CLERK_ENCRYPTION_KEY.
+    publishableKey: getPublishableKey(),
+  },
+)
 
 export const config = {
   matcher: [
-    // Clerk proxy and API routes
-    '/(api|trpc)(.*)',
-    '/__clerk/:path*',
-    // Ops role-based routes
-    '/hr-operations/:path*',
-    '/design-studio/:path*',
-    '/client-onboard/projects/:path*',
-    '/admin/driver-codes/:path*',
-    '/admin/settings/:path*',
-    // Exclude static assets and Next internals
-    '/((?!_next/static|_next/image|favicon.ico).*)',
+    // Skip Next.js internals and all static files, unless found in search params
+    "/((?!_next|[^?]*\\.(?:html?|css|js(?!on)|jpg|jpeg|gif|png|svg|ico|webp|woff2?|ttf|otf|map)).*)",
+    // Always run for API routes
+    "/(api|trpc)(.*)",
   ],
-};
+}
