@@ -6,6 +6,7 @@ import type Stripe from "stripe"
 
 import type { SessionUser } from "@/lib/auth"
 import { FREE_GENERATIONS, getCreditPack } from "@/lib/generator-packs"
+import { clientIp, rateLimitAll } from "@/lib/rate-limit"
 import { getSupabaseAdmin } from "@/lib/supabase/admin"
 
 const WALLET_COOKIE = "te_gen_wallet"
@@ -43,7 +44,28 @@ async function resolveWalletId(user: SessionUser | null, create: boolean): Promi
   return `anon:${id}`
 }
 
-export type GenerationCharge = { walletId: string | null; kind: "owner" | "free" | "paid" | "unmetered" }
+/**
+ * Storage folder for a caller's renders: their user ID, or a per-visitor folder
+ * derived from the anonymous wallet cookie (never a shared "anonymous" folder).
+ */
+export async function renderOwnerId(user: SessionUser | null): Promise<string> {
+  if (user) return user.userId
+  const walletId = await resolveWalletId(null, true)
+  if (!walletId) throw new Error("Could not resolve visitor wallet")
+  return `anon-${walletId.slice("anon:".length)}`
+}
+
+const RENDER_FILE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.(png|jpg)$/
+
+/** True only for `<ownerId>/<uuid>.<png|jpg>`, so callers can't reference other people's renders. */
+export function isOwnedRenderPath(path: unknown, ownerId: string): path is string {
+  if (typeof path !== "string" || path.length > 200) return false
+  const slash = path.indexOf("/")
+  if (slash <= 0) return false
+  return path.slice(0, slash) === ownerId && RENDER_FILE.test(path.slice(slash + 1))
+}
+
+export type GenerationCharge = { walletId: string | null; kind: "owner" | "free" | "paid" }
 export type ChargeResult = { ok: true; charge: GenerationCharge } | { ok: false }
 
 /** Uses one free try or one paid credit for a single lab image. */
@@ -53,14 +75,24 @@ export async function chargeGeneration(user: SessionUser | null): Promise<Charge
   const walletId = await resolveWalletId(user, true)
   if (!walletId) return { ok: false }
 
+  // A fresh cookie mints a fresh anonymous wallet, so free tries are also capped per IP.
+  if (!user) {
+    const ip = await clientIp()
+    const allowed = await rateLimitAll([
+      [`anon-gen-hour:${ip}`, 3600, FREE_GENERATIONS * 2],
+      [`anon-gen-day:${ip}`, 86_400, FREE_GENERATIONS * 4],
+    ])
+    if (!allowed) return { ok: false }
+  }
+
   const { data, error } = await getSupabaseAdmin().rpc("consume_generator_credit", {
     p_wallet: walletId,
     p_free: FREE_GENERATIONS,
   })
   if (error) {
-    // Keep the labs working if the credit ledger is briefly unreachable.
-    console.log("[v0] consume_generator_credit failed:", error.message)
-    return { ok: true, charge: { walletId, kind: "unmetered" } }
+    // Fail closed: never run paid AI renders when the ledger can't record them.
+    console.error("consume_generator_credit failed:", error.message)
+    return { ok: false }
   }
   if (data === "free" || data === "paid") return { ok: true, charge: { walletId, kind: data } }
   return { ok: false }

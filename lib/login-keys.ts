@@ -1,5 +1,7 @@
 import "server-only"
 
+import { randomInt } from "node:crypto"
+
 import { getSupabaseAdmin } from "@/lib/supabase/admin"
 import { normalizeRole, type Role } from "@/lib/roles"
 
@@ -60,29 +62,33 @@ function mapKey(row: LoginKeyRow): LoginKey {
   }
 }
 
-/** Human-friendly, unambiguous code like "TEA-7Q4K-2M9X" (no 0/O/1/I). */
+/** Human-friendly, unambiguous code like "TEA-7Q4K-2M9X-H3RP" (no 0/O/1/I), ~80 bits of entropy. */
 function generateCode(): string {
   const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
-  const block = (n: number) =>
-    Array.from({ length: n }, () => alphabet[Math.floor(Math.random() * alphabet.length)]).join("")
-  return `TEA-${block(4)}-${block(4)}`
+  const block = (n: number) => Array.from({ length: n }, () => alphabet[randomInt(alphabet.length)]).join("")
+  return `TEA-${block(4)}-${block(4)}-${block(4)}-${block(4)}`
 }
+
+/** Keys without an explicit expiry still lapse after this many days. */
+const DEFAULT_KEY_EXPIRY_DAYS = 14
+const MAX_KEY_EXPIRY_DAYS = 90
 
 export interface GenerateKeyInput {
   employeeId: string | null
   role: Role
   note?: string | null
-  /** Days until the code expires; null/undefined = no expiry. */
+  /** Days until the code expires; null/undefined = the default expiry. */
   expiresInDays?: number | null
   createdByClerkId: string
 }
 
 export async function generateLoginKey(input: GenerateKeyInput): Promise<LoginKey> {
   const supabase = getSupabaseAdmin()
-  const expiresAt =
+  const days =
     input.expiresInDays && input.expiresInDays > 0
-      ? new Date(Date.now() + input.expiresInDays * 86_400_000).toISOString()
-      : null
+      ? Math.min(input.expiresInDays, MAX_KEY_EXPIRY_DAYS)
+      : DEFAULT_KEY_EXPIRY_DAYS
+  const expiresAt = new Date(Date.now() + days * 86_400_000).toISOString()
 
   // Retry a few times in the unlikely event of a code collision.
   let lastError = ""
@@ -141,30 +147,25 @@ export async function redeemLoginKey(rawCode: string, clerkUserId: string): Prom
   const supabase = getSupabaseAdmin()
   const code = rawCode.trim().toUpperCase()
   if (!code) throw new Error("Enter your login key.")
+  const invalid = "That login key is not valid, or has expired or already been used."
+  const nowIso = new Date().toISOString()
 
-  const { data: found, error: findError } = await supabase
-    .from("employee_login_keys")
-    .select("*")
-    .eq("code", code)
-    .maybeSingle()
-  if (findError) throw new Error(`Could not check that key: ${findError.message}`)
-  if (!found) throw new Error("That login key is not valid.")
-
-  const row = found as LoginKeyRow
-  if (row.revoked_at) throw new Error("That login key has been revoked.")
-  if (row.used_at) throw new Error("That login key has already been used.")
-  if (row.expires_at && new Date(row.expires_at) < new Date()) throw new Error("That login key has expired.")
-
-  // Consume it atomically: only succeeds if still unused.
+  // Consume atomically in one statement: only an unused, unrevoked, unexpired key is claimed.
   const { data: claimed, error: claimError } = await supabase
     .from("employee_login_keys")
-    .update({ used_by_clerk_id: clerkUserId, used_at: new Date().toISOString() })
-    .eq("id", row.id)
+    .update({ used_by_clerk_id: clerkUserId, used_at: nowIso })
+    .eq("code", code)
     .is("used_at", null)
-    .select("id")
+    .is("revoked_at", null)
+    .or(`expires_at.is.null,expires_at.gt.${nowIso}`)
+    .select("*")
     .maybeSingle()
-  if (claimError) throw new Error(`Could not redeem that key: ${claimError.message}`)
-  if (!claimed) throw new Error("That login key has already been used.")
+  if (claimError) {
+    console.error("login key redemption failed:", claimError.message)
+    throw new Error("Could not redeem that key right now. Please try again.")
+  }
+  if (!claimed) throw new Error(invalid)
 
+  const row = claimed as LoginKeyRow
   return { keyId: row.id, employeeId: row.employee_id, role: normalizeRole(row.role) }
 }

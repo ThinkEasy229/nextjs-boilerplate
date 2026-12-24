@@ -170,6 +170,11 @@ export async function postTransaction(input: {
   redemptionId?: string | null
   actorClerkId?: string | null
 }): Promise<number> {
+  return (await postLedgerEntry(input)).balance
+}
+
+/** Same as postTransaction, but also returns the new ledger row ID so callers can reconcile races. */
+async function postLedgerEntry(input: Parameters<typeof postTransaction>[0]): Promise<{ id: string; balance: number }> {
   const supabase = getSupabaseAdmin()
 
   // Ensure an account exists (award targets may not have visited the portal yet).
@@ -186,17 +191,21 @@ export async function postTransaction(input: {
     })
   }
 
-  const { error } = await supabase.from("spark_transactions").insert({
-    clerk_user_id: input.clerkUserId,
-    delta: input.delta,
-    kind: input.kind,
-    reason: input.reason ?? null,
-    challenge_id: input.challengeId ?? null,
-    reward_id: input.rewardId ?? null,
-    redemption_id: input.redemptionId ?? null,
-    created_by_clerk_id: input.actorClerkId ?? null,
-  })
-  if (error) throw new Error(error.message)
+  const { data: row, error } = await supabase
+    .from("spark_transactions")
+    .insert({
+      clerk_user_id: input.clerkUserId,
+      delta: input.delta,
+      kind: input.kind,
+      reason: input.reason ?? null,
+      challenge_id: input.challengeId ?? null,
+      reward_id: input.rewardId ?? null,
+      redemption_id: input.redemptionId ?? null,
+      created_by_clerk_id: input.actorClerkId ?? null,
+    })
+    .select("id")
+    .single()
+  if (error || !row) throw new Error(error?.message ?? "Could not record points.")
 
   await recomputeAccount(input.clerkUserId)
   const { data } = await supabase
@@ -204,7 +213,7 @@ export async function postTransaction(input: {
     .select("balance")
     .eq("clerk_user_id", input.clerkUserId)
     .single()
-  return (data as { balance: number } | null)?.balance ?? 0
+  return { id: (row as { id: string }).id, balance: (data as { balance: number } | null)?.balance ?? 0 }
 }
 
 export async function listTransactions(clerkUserId: string, limit = 20): Promise<SparkTransaction[]> {
@@ -342,7 +351,7 @@ export async function claimChallenge(user: SessionUser, challengeId: string): Pr
     )
   }
 
-  return postTransaction({
+  const posted = await postLedgerEntry({
     clerkUserId: user.userId,
     displayName: user.fullName,
     role: user.role,
@@ -352,6 +361,36 @@ export async function claimChallenge(user: SessionUser, challengeId: string): Pr
     challengeId: challenge.id,
     actorClerkId: user.userId,
   })
+
+  // Two simultaneous claims can both pass the check above. The earliest ledger row wins;
+  // any later claim inside the same window is reversed so points are only awarded once.
+  const supabase = getSupabaseAdmin()
+  const { data: claims, error } = await supabase
+    .from("spark_transactions")
+    .select("id, created_at")
+    .eq("clerk_user_id", user.userId)
+    .eq("kind", "challenge")
+    .eq("challenge_id", challenge.id)
+    .order("created_at", { ascending: true })
+    .order("id", { ascending: true })
+  if (error) throw new Error(error.message)
+  const rows = (claims as { id: string; created_at: string }[]) ?? []
+  const mine = rows.findIndex((r) => r.id === posted.id)
+  const windowMs = challenge.cadence === "weekly" ? 7 * 864e5 : challenge.cadence === "monthly" ? 30 * 864e5 : Infinity
+  const duplicate =
+    mine > 0 &&
+    rows.slice(0, mine).some((r) => new Date(rows[mine].created_at).getTime() - new Date(r.created_at).getTime() < windowMs)
+  if (duplicate) {
+    await postTransaction({
+      clerkUserId: user.userId,
+      delta: -challenge.points,
+      kind: "reversal",
+      reason: `Duplicate claim reversed: ${challenge.title}`,
+      actorClerkId: user.userId,
+    })
+    throw new Error("You've already claimed this challenge.")
+  }
+  return posted.balance
 }
 
 /* -------------------------------- Rewards --------------------------------- */
@@ -465,9 +504,50 @@ export async function requestRedemption(user: SessionUser, rewardId: string): Pr
     .select("id")
     .single()
   if (error) throw new Error(error.message)
+  const redemptionId = (redemption as { id: string }).id
+
+  const cancel = async (message: string): Promise<never> => {
+    await supabase
+      .from("spark_redemptions")
+      .update({ status: "denied", updated_at: new Date().toISOString() })
+      .eq("id", redemptionId)
+    throw new Error(message)
+  }
+
+  // Reserve one unit with a compare-and-swap so two requests can't take the last item.
+  let reservedFrom: number | null = null
+  if (reward.inventory !== null) {
+    for (let attempt = 0; attempt < 3 && reservedFrom === null; attempt++) {
+      const fresh = await getReward(reward.id)
+      if (!fresh || fresh.inventory === null || fresh.inventory <= 0) break
+      const { data: took } = await supabase
+        .from("spark_rewards")
+        .update({ inventory: fresh.inventory - 1, updated_at: new Date().toISOString() })
+        .eq("id", reward.id)
+        .eq("inventory", fresh.inventory)
+        .select("id")
+      if (took && took.length > 0) reservedFrom = fresh.inventory
+    }
+    if (reservedFrom === null) await cancel("That reward is out of stock.")
+  }
+
+  const releaseInventory = async () => {
+    if (reservedFrom === null) return
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const fresh = await getReward(reward.id)
+      if (!fresh || fresh.inventory === null) return
+      const { data: put } = await supabase
+        .from("spark_rewards")
+        .update({ inventory: fresh.inventory + 1, updated_at: new Date().toISOString() })
+        .eq("id", reward.id)
+        .eq("inventory", fresh.inventory)
+        .select("id")
+      if (put && put.length > 0) return
+    }
+  }
 
   // Deduct points now; refunded automatically if the owner denies it.
-  await postTransaction({
+  const posted = await postLedgerEntry({
     clerkUserId: user.userId,
     displayName: user.fullName,
     role: user.role,
@@ -475,15 +555,23 @@ export async function requestRedemption(user: SessionUser, rewardId: string): Pr
     kind: "redeem",
     reason: `Redeemed: ${reward.title}`,
     rewardId: reward.id,
-    redemptionId: (redemption as { id: string }).id,
+    redemptionId,
     actorClerkId: user.userId,
   })
 
-  if (reward.inventory !== null) {
-    await supabase
-      .from("spark_rewards")
-      .update({ inventory: Math.max(0, reward.inventory - 1), updated_at: new Date().toISOString() })
-      .eq("id", reward.id)
+  // Concurrent redemptions can each pass the balance check; undo this one if it overspent.
+  if (posted.balance < 0) {
+    await postTransaction({
+      clerkUserId: user.userId,
+      delta: reward.cost,
+      kind: "refund",
+      reason: `Refunded (insufficient points): ${reward.title}`,
+      rewardId: reward.id,
+      redemptionId,
+      actorClerkId: user.userId,
+    })
+    await releaseInventory()
+    await cancel("You don't have enough points for this reward.")
   }
 }
 

@@ -10,16 +10,7 @@ const DRAFT_TTL_MS = 7 * 24 * 60 * 60 * 1000
 export const hashToken = (token: string) => createHash("sha256").update(token).digest("hex")
 const newToken = () => randomBytes(32).toString("base64url")
 
-/** Returns true when the call is allowed. Fails open only on infrastructure errors, never silently on abuse. */
-export async function rateLimit(key: string, windowSeconds: number, max: number): Promise<boolean> {
-  const { data, error } = await getSupabaseAdmin().rpc("hiring_rate_limit_hit", {
-    p_key: createHash("sha256").update(key).digest("hex"),
-    p_window_seconds: windowSeconds,
-    p_max: max,
-  })
-  if (error) return true
-  return data === true
-}
+export { rateLimit } from "@/lib/rate-limit"
 
 function addDays(date: Date, days: number) {
   const d = new Date(date)
@@ -205,7 +196,7 @@ export async function submitApplication(opts: {
   const findBy = async (column: "mobile" | "email", value: string) => {
     let q = supabase
       .from("hiring_applications")
-      .select("id, completed, confirmation_number, roles, supplements, source_history, status, email, mobile")
+      .select("id, email, mobile")
       .eq(column, value)
       .order("completed", { ascending: false })
       .order("created_at", { ascending: true })
@@ -217,53 +208,8 @@ export async function submitApplication(opts: {
   const match = (await findBy("mobile", g.mobile)) ?? (await findBy("email", g.email))
   const matchedOn = match ? (match.mobile === g.mobile ? "mobile" : "email") : null
 
-  if (match) {
-    const wasSubmitted = match.completed && !!match.confirmation_number
-    const confirmation = match.confirmation_number ?? (await nextConfirmationNumber())
-    const mergedRoles = Array.from(new Set([...(match.roles ?? []), ...g.roles]))
-    const history = Array.isArray(match.source_history) ? match.source_history : []
-
-    const { error } = await supabase
-      .from("hiring_applications")
-      .update({
-        ...general,
-        roles: mergedRoles,
-        supplements: { ...(match.supplements ?? {}), ...supplements },
-        source_history: [...history, { source: opts.source, at: nowIso, note: wasSubmitted ? `re-applied (matched on ${matchedOn})` : "submitted" }],
-        confirmation_number: confirmation,
-        completed: true,
-        ...(wasSubmitted
-          ? { possible_duplicate: true }
-          : {
-              status: "applied",
-              submitted_at: nowIso,
-              owner_head: "Wade",
-              next_step: "Mrs. Wade phone screen",
-              next_step_date: addDays(now, 2),
-            }),
-        resume_token_hash: null,
-        resume_expires_at: null,
-      })
-      .eq("id", match.id)
-    if (error) throw new Error("merge-failed")
-
-    await supabase.from("hiring_application_events").insert(
-      wasSubmitted
-        ? {
-            application_id: match.id,
-            event_type: "duplicate_flagged",
-            actor: "applicant",
-            detail: `Re-applied from source "${opts.source}", matched on ${matchedOn}. Roles now: ${mergedRoles.join(", ")}.${
-              matchedOn === "mobile" && match.email !== g.email ? " Email differs — check for a shared phone." : ""
-            }`,
-          }
-        : { application_id: match.id, event_type: "submitted", to_stage: "applied", actor: "applicant", detail: `source: ${opts.source}` },
-    )
-    if (draft) await supabase.from("hiring_applications").delete().eq("id", draft.id)
-
-    return { id: match.id, confirmationNumber: confirmation, roles: mergedRoles, updatedExisting: wasSubmitted }
-  }
-
+  // A public, unauthenticated submission must never modify another record, even one that
+  // shares this phone or email. Matches are stored as a separate record flagged for staff review.
   const confirmation = await nextConfirmationNumber()
   const submitted = {
     ...general,
@@ -277,6 +223,7 @@ export async function submitApplication(opts: {
     next_step_date: addDays(now, 2),
     resume_token_hash: null,
     resume_expires_at: null,
+    ...(match ? { possible_duplicate: true, duplicate_of: match.id } : {}),
   }
 
   let id: string
@@ -320,6 +267,16 @@ export async function submitApplication(opts: {
     actor: "applicant",
     detail: `source: ${opts.source}. Next step: ${NEXT_STEP_PROMISE}`,
   })
+  if (match) {
+    await supabase.from("hiring_application_events").insert({
+      application_id: id,
+      event_type: "duplicate_flagged",
+      actor: "applicant",
+      detail: `Possible duplicate of an existing application (matched on ${matchedOn}). Review and merge manually.${
+        matchedOn === "mobile" && match.email !== g.email ? " Email differs — check for a shared phone." : ""
+      }`,
+    })
+  }
 
   return { id, confirmationNumber: confirmation, roles: g.roles, updatedExisting: false }
 }

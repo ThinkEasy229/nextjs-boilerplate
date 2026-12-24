@@ -44,6 +44,15 @@ export async function updateUserRoleAction(
   if (!target) {
     return { ok: false, message: "That user could not be found." }
   }
+  if ((nextRole === "owner" || target.role === "owner") && auth.user.role !== "owner") {
+    return { ok: false, message: "Only the Owner can grant or remove Owner access." }
+  }
+  if (target.role === "owner" && nextRole !== "owner") {
+    const ownerCount = directory.filter((u) => u.role === "owner").length
+    if (ownerCount <= 1) {
+      return { ok: false, message: "You can't remove the last Owner." }
+    }
+  }
   if (target.role === "hr_admin" && nextRole !== "hr_admin") {
     const adminCount = directory.filter((u) => u.role === "hr_admin").length
     if (adminCount <= 1) {

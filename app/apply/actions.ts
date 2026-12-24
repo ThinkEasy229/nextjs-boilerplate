@@ -1,19 +1,14 @@
 "use server"
 
 import { after } from "next/server"
-import { headers } from "next/headers"
 import { HIRING_EMAIL_DELIVERY_VERIFIED, sanitizeSource } from "@/lib/hiring/config"
 import { contactSchema, generalSchema, validateSupplements, zodErrors, type ApplicationForm, type FieldErrors, type GeneralForm } from "@/lib/hiring/schema"
 import { notifyNewSubmission, sendApplicantReceipt, sendResumeLink } from "@/lib/hiring/notify"
-import { createOrUpdateDraft, draftColumns, draftEmailForToken, rateLimit, submitApplication } from "@/lib/hiring/store"
+import { createOrUpdateDraft, draftColumns, draftEmailForToken, submitApplication } from "@/lib/hiring/store"
+import { clientIp, rateLimit } from "@/lib/rate-limit"
 
 const GENERIC_ERROR = "Something went wrong on our side. Please try again in a moment."
 const BUSY_ERROR = "Too many tries from this device. Please wait a few minutes and try again."
-
-async function clientIp() {
-  const h = await headers()
-  return h.get("x-forwarded-for")?.split(",")[0]?.trim() || h.get("x-real-ip") || "unknown"
-}
 
 const validToken = (t: unknown): t is string => typeof t === "string" && /^[A-Za-z0-9_-]{43}$/.test(t)
 

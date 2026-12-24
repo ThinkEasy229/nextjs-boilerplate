@@ -10,6 +10,7 @@ import {
 import { z } from "zod"
 
 import { getSessionUser } from "@/lib/auth"
+import { clientIp, rateLimitAll } from "@/lib/rate-limit"
 import { canManageHr } from "@/lib/roles"
 import { buildSystemPrompt } from "@/lib/assistant/knowledge"
 import {
@@ -24,19 +25,63 @@ import { STATUS_LABELS, type ApplicationStatus } from "@/lib/types"
 // Support assistant responses may take a few steps (tool call + reply).
 export const maxDuration = 30
 
+const MAX_MESSAGES = 30
+const MAX_TEXT_CHARS = 4000
+
+/** Keeps only user/assistant text parts, so the client can't inject system prompts or fake tool results. */
+function sanitizeMessages(input: unknown): UIMessage[] | null {
+  if (!Array.isArray(input) || input.length === 0) return null
+  const recent = input.slice(-MAX_MESSAGES)
+  const cleaned: UIMessage[] = []
+  for (const m of recent) {
+    if (!m || typeof m !== "object") return null
+    const { id, role, parts } = m as { id?: unknown; role?: unknown; parts?: unknown }
+    if (role !== "user" && role !== "assistant") continue
+    if (!Array.isArray(parts)) return null
+    const textParts = parts
+      .filter((p): p is { type: "text"; text: string } => p?.type === "text" && typeof p.text === "string")
+      .map((p) => ({ type: "text" as const, text: p.text.slice(0, MAX_TEXT_CHARS) }))
+    if (textParts.length === 0) continue
+    cleaned.push({ id: typeof id === "string" ? id.slice(0, 100) : crypto.randomUUID(), role, parts: textParts })
+  }
+  if (cleaned.length === 0 || cleaned[cleaned.length - 1].role !== "user") return null
+  return cleaned
+}
+
 export async function POST(req: Request) {
-  const { messages }: { messages: UIMessage[] } = await req.json()
+  let body: unknown
+  try {
+    body = await req.json()
+  } catch {
+    return Response.json({ error: "Invalid request." }, { status: 400 })
+  }
+  const messages = sanitizeMessages((body as { messages?: unknown } | null)?.messages)
+  if (!messages) return Response.json({ error: "Invalid request." }, { status: 400 })
 
   // Resolve the caller server-side. All tool authorization is derived from this
   // session, never from anything the client sends, so a user cannot escalate by
   // editing the request body.
   const user = await getSessionUser()
 
+  const ip = await clientIp()
+  const allowed = await rateLimitAll(
+    user
+      ? [[`assistant-user:${user.userId}`, 3600, 120]]
+      : [
+          [`assistant-ip-10m:${ip}`, 600, 20],
+          [`assistant-ip-day:${ip}`, 86_400, 100],
+        ],
+  )
+  if (!allowed) {
+    return Response.json({ error: "You've sent a lot of messages. Please wait a bit and try again." }, { status: 429 })
+  }
+
   const result = streamText({
     model: "openai/gpt-4.1-mini",
     system: buildSystemPrompt(user),
     messages: await convertToModelMessages(messages),
     stopWhen: stepCountIs(5),
+    maxOutputTokens: 800,
     tools: {
       // Public: campaign package catalog. Safe for anyone to read.
       getPackages: tool({

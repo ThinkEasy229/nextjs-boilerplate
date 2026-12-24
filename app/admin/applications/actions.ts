@@ -296,7 +296,18 @@ export async function addRateCardAction(_: ActionState, formData: FormData): Pro
   const supabase = getSupabaseAdmin()
   const { data: current } = await supabase.from("hiring_rate_cards").select("id, role_label").eq("role", r.role).eq("active", true).maybeSingle()
   if (!current) return { ok: false, message: "Unknown rate-card role." }
-  await supabase.from("hiring_rate_cards").update({ active: false }).eq("id", current.id)
+  // Only the request that actually deactivates the current row may insert its replacement,
+  // so two simultaneous saves can't leave two active rates for one role.
+  const { data: retired, error: retireError } = await supabase
+    .from("hiring_rate_cards")
+    .update({ active: false })
+    .eq("id", current.id)
+    .eq("active", true)
+    .select("id")
+  if (retireError) return { ok: false, message: "Could not save the new rate." }
+  if (!retired || retired.length === 0) {
+    return { ok: false, message: "This rate was just changed by someone else. Refresh and try again." }
+  }
   const { error } = await supabase.from("hiring_rate_cards").insert({
     role: r.role,
     role_label: current.role_label,

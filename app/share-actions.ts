@@ -2,10 +2,14 @@
 
 import { authorize } from "@/lib/auth"
 import { BILLBOARD_RENDERS_BUCKET } from "@/lib/billboard-data"
+import { isOwnedRenderPath } from "@/lib/generator-credits"
+import { canManageWrapSubmissions } from "@/lib/roles"
 import { getSupabaseAdmin } from "@/lib/supabase/admin"
 import { WRAP_RENDERS_BUCKET } from "@/lib/wrap-data"
 
 const SHARE_ROLES = ["applicant", "recruiter", "hr_admin", "design"] as const
+/** Staff may share any submitted render, but only plain `<folder>/<file>` paths with no traversal. */
+const STAFF_PATH = /^[A-Za-z0-9_-]{1,80}\/[0-9a-f-]{36}\.(png|jpg)$/
 
 export type ShareKind = "wrap" | "billboard"
 
@@ -29,6 +33,11 @@ export async function getShareRenderDataUrlAction(
   if (!authResult.ok) return { ok: false, message: authResult.error }
 
   if (!renderPath) return { ok: false, message: "No render to share yet." }
+  const { user } = authResult
+  const isStaff = canManageWrapSubmissions(user.role) || user.role === "owner"
+  if (!isOwnedRenderPath(renderPath, user.userId) && !(isStaff && STAFF_PATH.test(renderPath))) {
+    return { ok: false, message: "You can only share your own renders." }
+  }
 
   const bucket = kind === "billboard" ? BILLBOARD_RENDERS_BUCKET : WRAP_RENDERS_BUCKET
 

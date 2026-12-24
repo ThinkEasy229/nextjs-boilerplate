@@ -89,7 +89,10 @@ export async function sendEnvelopeAction(envelopeId: string) {
   if (!template?.provider_template_id || !recipient) return { ok: false as const, message: "The template or recipient is missing." }
 
   const db = getSupabaseAdmin()
-  await db.from("signature_envelopes").update({ status: "queued", updated_at: new Date().toISOString() }).eq("id", envelope.id).eq("status", "draft")
+  // Only the request that moves the envelope out of draft may call DocuSign, so it is sent once.
+  const { data: claimed, error: claimError } = await db.from("signature_envelopes").update({ status: "queued", updated_at: new Date().toISOString() }).eq("id", envelope.id).eq("status", "draft").select("id")
+  if (claimError) return { ok: false as const, message: "Could not start sending. Try again." }
+  if (!claimed || claimed.length === 0) return { ok: false as const, message: "This document is already being sent." }
   try {
     const sent = await sendTemplateEnvelope({ userId: permission.user.userId, templateId: template.provider_template_id, roleName: "Signer", recipientName: recipient.name, recipientEmail: recipient.email, subject: envelope.subject, message: envelope.message })
     const now = new Date().toISOString()

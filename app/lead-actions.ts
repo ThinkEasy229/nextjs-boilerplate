@@ -6,6 +6,7 @@ import { requireRole } from "@/lib/auth"
 import { BUSINESS } from "@/lib/business"
 import { createLead, updateLeadStatus, type NewLead } from "@/lib/leads-data"
 import { sendEmail } from "@/lib/notify"
+import { clientIp, rateLimitAll } from "@/lib/rate-limit"
 import { LEAD_STATUSES, type LeadInterest, type LeadStatus } from "@/lib/types"
 
 export interface LeadFormState {
@@ -17,6 +18,17 @@ const INTERESTS: LeadInterest[] = ["wrap", "billboard", "both"]
 
 function clean(v: FormDataEntryValue | null, max = 500): string {
   return typeof v === "string" ? v.trim().slice(0, max) : ""
+}
+
+const RATE_LIMIT_MESSAGE = "Too many requests from this device. Please wait a bit and try again, or call us."
+
+/** Each saved lead sends an email, so cap submissions per IP: 5 per 10 minutes and 20 per day. */
+async function leadRateLimitOk(kind: "lead" | "referral"): Promise<boolean> {
+  const ip = await clientIp()
+  return rateLimitAll([
+    [`${kind}-10m:${ip}`, 600, 5],
+    [`${kind}-day:${ip}`, 86_400, 20],
+  ])
 }
 
 export async function submitLeadAction(formData: FormData): Promise<LeadFormState> {
@@ -42,6 +54,7 @@ export async function submitLeadAction(formData: FormData): Promise<LeadFormStat
   if (!email && !phone) {
     return { ok: false, message: "Please add an email or phone so we can send your mockup." }
   }
+  if (!(await leadRateLimitOk("lead"))) return { ok: false, message: RATE_LIMIT_MESSAGE }
 
   const lead: NewLead = {
     name,
@@ -127,6 +140,7 @@ export async function submitReferralAction(formData: FormData): Promise<LeadForm
   if (!email && !phone) {
     return { ok: false, message: "Please add a way for us to reach the business you're referring." }
   }
+  if (!(await leadRateLimitOk("referral"))) return { ok: false, message: RATE_LIMIT_MESSAGE }
 
   const lead: NewLead = {
     name,

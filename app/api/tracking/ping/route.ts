@@ -66,26 +66,44 @@ export async function POST(request: Request) {
   })
   if (pingError) return NextResponse.json({ error: pingError.message }, { status: 500 })
 
-  // Update running totals on the session.
-  const prevLat = session.last_lat as number | null
-  const prevLng = session.last_lng as number | null
-  const addedKm = prevLat !== null && prevLng !== null ? haversineKm(prevLat, prevLng, lat, lng) : 0
-  const label = areaLabel(lat, lng)
-  const areas: string[] = Array.isArray(session.areas) ? (session.areas as string[]) : []
-  const nextAreas = areas.includes(label) ? areas : [...areas, label].slice(-40)
+  // Update running totals with compare-and-swap on ping_count so concurrent pings
+  // can't overwrite each other's distance and count.
+  let current = session
+  for (let attempt = 0; attempt < 4; attempt++) {
+    const prevLat = current.last_lat as number | null
+    const prevLng = current.last_lng as number | null
+    const addedKm = prevLat !== null && prevLng !== null ? haversineKm(prevLat, prevLng, lat, lng) : 0
+    const label = areaLabel(lat, lng)
+    const areas: string[] = Array.isArray(current.areas) ? (current.areas as string[]) : []
+    const nextAreas = areas.includes(label) ? areas : [...areas, label].slice(-40)
+    const prevCount = (current.ping_count as number | null) ?? 0
 
-  const { error: updateError } = await supabase
-    .from("driver_route_sessions")
-    .update({
-      last_lat: lat,
-      last_lng: lng,
-      distance_km: Number(session.distance_km ?? 0) + addedKm,
-      ping_count: (session.ping_count ?? 0) + 1,
-      areas: nextAreas,
-    })
-    .eq("id", sessionId)
-    .eq("status", "active")
-  if (updateError) return NextResponse.json({ error: updateError.message }, { status: 500 })
+    let update = supabase
+      .from("driver_route_sessions")
+      .update({
+        last_lat: lat,
+        last_lng: lng,
+        distance_km: Number(current.distance_km ?? 0) + addedKm,
+        ping_count: prevCount + 1,
+        areas: nextAreas,
+      })
+      .eq("id", sessionId)
+      .eq("status", "active")
+    update = current.ping_count === null ? update.is("ping_count", null) : update.eq("ping_count", prevCount)
+    const { data: updated, error: updateError } = await update.select("id")
+    if (updateError) return NextResponse.json({ error: "Could not update route totals." }, { status: 500 })
+    if (updated && updated.length > 0) return NextResponse.json({ ok: true })
 
-  return NextResponse.json({ ok: true })
+    const { data: fresh } = await supabase
+      .from("driver_route_sessions")
+      .select("id, clerk_user_id, status, last_lat, last_lng, distance_km, ping_count, areas")
+      .eq("id", sessionId)
+      .maybeSingle()
+    if (!fresh || fresh.status !== "active") {
+      return NextResponse.json({ error: "Route session is not active." }, { status: 409 })
+    }
+    current = fresh
+  }
+
+  return NextResponse.json({ error: "Too many simultaneous updates. Try again." }, { status: 409 })
 }

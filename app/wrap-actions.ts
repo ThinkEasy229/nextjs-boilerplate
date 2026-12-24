@@ -13,7 +13,7 @@ import {
   uploadWrapRender,
 } from "@/lib/wrap-data"
 import { decodeDataUrl } from "@/lib/ai-image"
-import { chargeGeneration, refundGeneration } from "@/lib/generator-credits"
+import { chargeGeneration, isOwnedRenderPath, refundGeneration, renderOwnerId } from "@/lib/generator-credits"
 import { PAYWALL_MESSAGE } from "@/lib/generator-packs"
 import {
   generateWrapAngle,
@@ -63,7 +63,7 @@ export async function generateWrapPreviewAction(
   // Previewing is public — anyone can design and render a mockup. Signing in is
   // only required to SEND the mockup to the team (see submitWrapAction).
   const sessionUser = await getSessionUser()
-  const owner = sessionUser?.userId ?? "anonymous"
+  const owner = await renderOwnerId(sessionUser)
 
   let spec
   try {
@@ -115,7 +115,7 @@ export async function generateWrapAngleAction(
   basePath: string,
 ): Promise<RefineState> {
   const sessionUser = await getSessionUser()
-  const owner = sessionUser?.userId ?? "anonymous"
+  const owner = await renderOwnerId(sessionUser)
 
   let spec
   try {
@@ -124,6 +124,9 @@ export async function generateWrapAngleAction(
     return { ok: false, message: "That wrap configuration is invalid." }
   }
 
+  if (!isOwnedRenderPath(basePath, owner)) {
+    return { ok: false, message: "We couldn't load the base render for this angle. Try regenerating." }
+  }
   const base = await downloadWrapRender(basePath).catch(() => null)
   if (!base) return { ok: false, message: "We couldn't load the base render for this angle. Try regenerating." }
 
@@ -164,11 +167,14 @@ export async function refineWrapAction(
   instruction: string,
 ): Promise<RefineState> {
   const sessionUser = await getSessionUser()
-  const owner = sessionUser?.userId ?? "anonymous"
+  const owner = await renderOwnerId(sessionUser)
 
   const tweak = clean(instruction, 300)
   if (!tweak) return { ok: false, message: "Tell us what to adjust first." }
 
+  if (!isOwnedRenderPath(renderPath, owner)) {
+    return { ok: false, message: "We couldn't load that render to edit. Try regenerating." }
+  }
   const current = await downloadWrapRender(renderPath).catch(() => null)
   if (!current) return { ok: false, message: "We couldn't load that render to edit. Try regenerating." }
 
@@ -209,6 +215,15 @@ export async function submitWrapAction(
   if (!authResult.ok) return { ok: false, message: authResult.error }
   const user = authResult.user
 
+  const VIEW_SIDES: readonly WrapView[] = ["driver", "passenger", "front", "rear", "hood"]
+  if (
+    !Array.isArray(renderViews) ||
+    renderViews.length > VIEW_SIDES.length ||
+    renderViews.some((v) => !v || !VIEW_SIDES.includes(v.side) || !isOwnedRenderPath(v.path, user.userId))
+  ) {
+    return { ok: false, message: "Please generate your design again after signing in, then send it." }
+  }
+
   // The driver view is canonical; fall back to whatever we have if it's absent.
   const renderPath = renderViews.find((v) => v.side === "driver")?.path ?? renderViews[0]?.path ?? null
 
@@ -232,9 +247,17 @@ export async function submitWrapAction(
         const missing = (["passenger", "front", "rear", "hood"] as const).filter((s) => !have.has(s))
         const results = await Promise.allSettled(
           missing.map(async (side) => {
-            const img = await generateWrapAngle(spec, side, base)
-            const path = await uploadWrapRender(user.userId, img.bytes, img.mimeType)
-            return { side, path }
+            // Each backfilled angle is a real AI render, so it uses a try or credit like any other.
+            const charged = await chargeGeneration(user)
+            if (!charged.ok) throw new Error("no credit for backfill")
+            try {
+              const img = await generateWrapAngle(spec, side, base)
+              const path = await uploadWrapRender(user.userId, img.bytes, img.mimeType)
+              return { side, path }
+            } catch (err) {
+              await refundGeneration(charged.charge)
+              throw err
+            }
           }),
         )
         for (const r of results) {

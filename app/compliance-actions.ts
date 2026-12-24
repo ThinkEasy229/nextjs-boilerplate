@@ -4,7 +4,7 @@ import { headers } from "next/headers"
 import { revalidatePath } from "next/cache"
 
 import { getSessionUser, requireUser } from "@/lib/auth"
-import { canManageHr, isStaffRole } from "@/lib/roles"
+import { canManageHr, isEmployeeRole, isStaffRole, type Role } from "@/lib/roles"
 import { getPolicy, requiredPoliciesFor } from "@/lib/policies"
 import {
   addTicketMessage,
@@ -18,6 +18,15 @@ import {
 
 type ActionState = { ok: boolean; error?: string; message?: string }
 
+/** The portal audience must come from the caller's role, not from what the browser claims. */
+function roleMatchesAudience(role: Role, audience: unknown): audience is "driver" | "client" {
+  if (audience !== "driver" && audience !== "client") return false
+  if (role === "owner") return true
+  if (audience === "client") return role === "client"
+  return role === "driver" || isEmployeeRole(role)
+}
+const WRONG_PORTAL = "This action isn't available for your account type."
+
 /* -------------------------------------------------------------------------- */
 /* Policy acceptance                                                          */
 /* -------------------------------------------------------------------------- */
@@ -28,6 +37,8 @@ export async function acceptPoliciesAction(
   slugs: string[],
 ): Promise<ActionState> {
   const user = await requireUser()
+  if (!roleMatchesAudience(user.role, audience)) return { ok: false, error: WRONG_PORTAL }
+  if (!Array.isArray(slugs)) return { ok: false, error: "Please agree to all of the listed policies to continue." }
 
   const required = requiredPoliciesFor(audience)
   const requiredSlugs = new Set(required.map((p) => p.slug))
@@ -73,6 +84,7 @@ export async function createTicketAction(
   input: { category: string; subject: string; message: string },
 ): Promise<ActionState> {
   const user = await requireUser()
+  if (!roleMatchesAudience(user.role, audience)) return { ok: false, error: WRONG_PORTAL }
 
   const subject = input.subject?.trim()
   const message = input.message?.trim()
@@ -106,6 +118,7 @@ export async function replyToMyTicketAction(
   body: string,
 ): Promise<ActionState> {
   const user = await requireUser()
+  if (!roleMatchesAudience(user.role, audience)) return { ok: false, error: WRONG_PORTAL }
   const text = body?.trim()
   if (!text) return { ok: false, error: "Message can't be empty." }
 

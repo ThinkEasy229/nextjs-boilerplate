@@ -4,7 +4,7 @@ import { revalidatePath } from "next/cache"
 
 import { decodeDataUrl } from "@/lib/ai-image"
 import { authorize, getSessionUser } from "@/lib/auth"
-import { chargeGeneration, refundGeneration } from "@/lib/generator-credits"
+import { chargeGeneration, isOwnedRenderPath, refundGeneration, renderOwnerId } from "@/lib/generator-credits"
 import { PAYWALL_MESSAGE } from "@/lib/generator-packs"
 import {
   createBillboardSubmission,
@@ -63,6 +63,11 @@ export async function generateBillboardPreviewAction(
     return { ok: false, message: "That billboard selection is invalid. Please pick a billboard." }
   }
 
+  const owner = await renderOwnerId(sessionUser)
+  if (basePlatePath && !isOwnedRenderPath(basePlatePath, owner)) {
+    return { ok: false, message: "That base scene isn't available. Please generate a fresh mockup." }
+  }
+
   const charged = await chargeGeneration(sessionUser)
   if (!charged.ok) return { ok: false, paywall: true, message: PAYWALL_MESSAGE }
 
@@ -87,11 +92,7 @@ export async function generateBillboardPreviewAction(
         : await generateBillboardRender(spec.prompt)
     }
 
-    const renderPath = await uploadBillboardRender(
-      sessionUser?.userId ?? "anonymous",
-      render.bytes,
-      render.mimeType,
-    )
+    const renderPath = await uploadBillboardRender(owner, render.bytes, render.mimeType)
     const renderUrl = await getBillboardRenderSignedUrl(renderPath)
     if (!renderUrl) throw new Error("Could not sign render URL")
 
@@ -137,6 +138,10 @@ export async function submitBillboardAction(
     spec = resolveBillboardSpec(config)
   } catch {
     return { ok: false, message: "That billboard selection is invalid." }
+  }
+
+  if (renderPath && !isOwnedRenderPath(renderPath, user.userId)) {
+    return { ok: false, message: "Please generate your mockup again after signing in, then send it." }
   }
 
   try {

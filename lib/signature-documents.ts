@@ -46,11 +46,19 @@ export async function listManagedEnvelopes(audience?: DocumentAudience): Promise
 }
 
 export async function listRecipientEnvelopes(userId: string, email: string | null): Promise<SignatureEnvelope[]> {
-  let recipients = getSupabaseAdmin().from("signature_recipients").select("envelope_id").eq("clerk_user_id", userId)
-  if (email) recipients = recipients.or(`email.ilike.${email}`)
-  const { data: matches, error: matchError } = await recipients
-  if (matchError) throw new Error("Could not load your documents.")
-  const ids = [...new Set((matches ?? []).map((row) => row.envelope_id))]
+  const db = getSupabaseAdmin()
+  const byUser = await db.from("signature_recipients").select("envelope_id").eq("clerk_user_id", userId)
+  if (byUser.error) throw new Error("Could not load your documents.")
+  const matches = [...(byUser.data ?? [])]
+  // Match the email exactly (case-insensitive), with filter syntax and wildcards escaped,
+  // instead of building a PostgREST `or` filter from the raw address.
+  if (email && email.length <= 254) {
+    const literal = email.replace(/[\\%_]/g, (c) => `\\${c}`)
+    const byEmail = await db.from("signature_recipients").select("envelope_id").ilike("email", literal)
+    if (byEmail.error) throw new Error("Could not load your documents.")
+    matches.push(...(byEmail.data ?? []))
+  }
+  const ids = [...new Set(matches.map((row) => row.envelope_id))]
   if (!ids.length) return []
   const { data, error } = await getSupabaseAdmin().from("signature_envelopes").select("*, signature_recipients(*)").in("id", ids).order("created_at", { ascending: false })
   if (error) throw new Error("Could not load your documents.")

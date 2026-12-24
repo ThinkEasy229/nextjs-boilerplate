@@ -6,6 +6,7 @@ import { revalidatePath } from "next/cache"
 import { authorize, getSessionUser } from "@/lib/auth"
 import { linkEmployeeToClerk } from "@/lib/employees-data"
 import { generateLoginKey, redeemLoginKey, revokeLoginKey } from "@/lib/login-keys"
+import { clientIp, rateLimitAll } from "@/lib/rate-limit"
 import { isRole, type Role } from "@/lib/roles"
 
 export interface KeyActionState {
@@ -76,6 +77,15 @@ export async function redeemLoginKeyAction(
 
   const code = String(formData.get("code") ?? "").trim()
   if (!code) return { ok: false, message: "Enter your login key." }
+  if (code.length > 64) return { ok: false, message: "That login key is not valid." }
+
+  const allowed = await rateLimitAll([
+    [`login-key-user:${user.userId}`, 3600, 10],
+    [`login-key-ip:${await clientIp()}`, 3600, 20],
+  ])
+  if (!allowed) {
+    return { ok: false, message: "Too many attempts. Please wait an hour or ask HR for help." }
+  }
 
   try {
     const redeemed = await redeemLoginKey(code, user.userId)
