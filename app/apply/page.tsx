@@ -1,106 +1,83 @@
 import type { Metadata } from "next"
-import { CheckCircle2 } from "lucide-react"
-import { redirect } from "next/navigation"
 import { SiteHeader } from "@/components/site-header"
-import { ApplicationForm } from "@/components/apply/application-form"
-import { ApplyAuthGate } from "@/components/apply/apply-auth-gate"
-import { DocumentManager } from "@/components/apply/document-manager"
-import { getSessionUser } from "@/lib/auth"
-import { getOrCreateMyDraft, listDocumentsForApplication } from "@/lib/data"
-import { getOpeningBySlug } from "@/lib/openings"
+import { ApplyWizard } from "@/components/hiring/apply/apply-wizard"
+import { sanitizeSource, type Track } from "@/lib/hiring/config"
+import { EMPTY_GENERAL, type ApplicationForm, type SupplementValues } from "@/lib/hiring/schema"
+import { loadDraft } from "@/lib/hiring/store"
 
 export const metadata: Metadata = {
-  title: "Apply — Now Hiring Veterans",
+  title: "Apply — Now Hiring | Think Easy Agency",
   description:
-    "Apply to Think Easy Agency for Brand Ambassador and in-house roles. Veterans encouraged to apply — priority review for veteran applicants.",
+    "Now hiring across South Georgia & North Florida: brand ambassador drivers, event ambassadors, content creators, wrap installers, and SDRs. Apply in about 5 minutes.",
+}
+
+export const dynamic = "force-dynamic"
+
+const yn = (v: boolean | null | undefined) => (v === true ? "yes" : v === false ? "no" : "") as "yes" | "no" | ""
+
+async function resumeForm(token: string): Promise<{ form: ApplicationForm; source: string } | null> {
+  if (!/^[A-Za-z0-9_-]{43}$/.test(token)) return null
+  const d = await loadDraft(token)
+  if (!d) return null
+  const a = (d.availability ?? {}) as Record<string, boolean>
+  const supplements = (d.supplements ?? {}) as Record<string, unknown>
+  return {
+    source: d.source,
+    form: {
+      general: {
+        ...EMPTY_GENERAL,
+        legal_name: d.legal_name ?? "",
+        preferred_name: d.preferred_name ?? "",
+        mobile: d.mobile ?? "",
+        text_ok: yn(d.text_ok),
+        email: d.email ?? "",
+        city: d.city ?? "",
+        zip: d.zip ?? "",
+        roles: d.roles ?? [],
+        avail_weekdays: !!a.weekdays,
+        avail_evenings: !!a.evenings,
+        avail_weekends: !!a.weekends,
+        overnight_travel: yn(a.overnight_travel),
+        earliest_start: d.earliest_start ?? "",
+        transportation: yn(d.transportation),
+        referral_source: d.referral_source ?? "",
+        referral_detail: d.referral_detail ?? "",
+        why_think_easy: d.why_think_easy ?? "",
+      },
+      supplements: supplements as Partial<Record<Track, SupplementValues>>,
+    },
+  }
 }
 
 export default async function ApplyPage({
   searchParams,
 }: {
-  searchParams: Promise<{ role?: string; reset?: string }>
+  searchParams: Promise<{ src?: string; kiosk?: string; resume?: string }>
 }) {
-  const { role, reset } = await searchParams
-  const job = getOpeningBySlug(role)
-  const returnTo = job ? `/apply?role=${job.slug}` : "/apply"
-
-  const user = await getSessionUser()
-
-  // Signed-in users who aren't applicants can't fill out an application.
-  if (user && user.role !== "applicant") {
-    redirect("/denied")
-  }
-
-  const application = user ? await getOrCreateMyDraft(user) : null
-
-  // Already submitted — send them to the read-only status view.
-  if (application && application.status !== "draft") {
-    redirect("/dashboard")
-  }
-
-  const documents = application ? await listDocumentsForApplication(application.id) : []
+  const params = await searchParams
+  const kiosk = params.kiosk === "1"
+  const resumed = params.resume && !kiosk ? await resumeForm(params.resume) : null
+  const source = resumed?.source ?? sanitizeSource(params.src ?? (kiosk ? "kiosk" : undefined))
 
   return (
-    <div className="min-h-screen bg-background">
-      <SiteHeader />
-      <main className="mx-auto max-w-3xl px-4 py-10 sm:px-6">
-        {reset ? (
-          <div className="mb-6 flex items-center gap-2 rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-4 py-3 text-sm font-medium text-foreground">
-            <CheckCircle2 className="size-4 shrink-0 text-emerald-600 dark:text-emerald-400" aria-hidden="true" />
-            Your previous application was cleared. Choose the correct position below and start fresh.
-          </div>
-        ) : null}
-        <div className="mb-8">
-          <p className="text-sm font-medium text-accent">
-            {job ? "Now hiring · nationwide" : "Now recruiting · North Florida + South Georgia"}
+    <div className="min-h-dvh bg-background">
+      {kiosk ? (
+        <header className="border-b border-border px-5 py-4">
+          <p className="text-lg font-black tracking-tight text-foreground">
+            Think Easy <span className="text-accent">Agency</span>
           </p>
-          <h1 className="mt-1 text-3xl font-semibold tracking-tight text-foreground text-balance">
-            {job
-              ? user
-                ? `Apply for ${job.title}`
-                : `Apply for the ${job.title} role`
-              : user
-                ? "Tell us about you and your vehicle"
-                : "Apply to drive with Think Easy Agency"}
-          </h1>
-          <p className="mt-2 max-w-prose text-muted-foreground text-pretty">
-            {job ? (
-              <>
-                Complete the sections below and attach your resume. Fields marked with{" "}
-                <span className="text-accent">*</span> are required to submit. After you submit, you can
-                track your status from your dashboard.
-              </>
-            ) : user ? (
-              <>
-                Pick the position you&apos;re applying for, complete the sections below, and attach your
-                vehicle photos and verification documents. Fields marked with{" "}
-                <span className="text-accent">*</span> are required to submit. After you submit, track your
-                approval status and campaign assignments from your dashboard.
-              </>
-            ) : (
-              "Apply for campaign-based Brand Ambassador Driver opportunities across North Florida and South Georgia. Rideshare drivers are a plus, but not required. First, create an account or sign in so we can save your progress securely."
-            )}
-          </p>
-        </div>
-
-        {user && application ? (
-          <div className="flex flex-col gap-6">
-            <ApplicationForm application={application} job={job} />
-            {job ? (
-              <DocumentManager
-                documents={documents}
-                editable
-                allowedTypes={["other"]}
-                defaultType="other"
-                description="Upload your resume (PDF). Add a cover letter, portfolio PDF, or reel link write-up as additional files if you like."
-              />
-            ) : (
-              <DocumentManager documents={documents} editable />
-            )}
-          </div>
-        ) : (
-          <ApplyAuthGate returnTo={returnTo} roleLabel={job?.title} />
-        )}
+        </header>
+      ) : (
+        <SiteHeader />
+      )}
+      <main className="mx-auto flex w-full max-w-2xl flex-col px-5 py-8 sm:py-14">
+        <ApplyWizard
+          source={source}
+          kiosk={kiosk}
+          initialForm={resumed?.form}
+          initialToken={resumed ? params.resume : undefined}
+          resumeError={!!params.resume && !resumed && !kiosk}
+        />
       </main>
     </div>
   )
